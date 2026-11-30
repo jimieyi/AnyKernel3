@@ -81,8 +81,13 @@ verify_finasu_native_susfs() {
 
   # my_* 符号已全局导出（6.6/6.12 主补丁在 security/selinux/{hooks,selinuxfs}.c 内联调用）
   for SYM in my_write_context my_write_access my_setprocattr; do
-    grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
-      || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    if [ "$SYM" = "my_setprocattr" ]; then
+      grep -qE '^(KSU_SETPROCATTR_LINKAGE )?int (__nocfi )?my_setprocattr\(const char \*name, void \*value, size_t size\)$' "$FINASU_KSU/feature/selinux_hide.c" \
+        || { echo "::error::FinaSU selinux_hide.c 未定义 my_setprocattr（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    else
+      grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
+        || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
+    fi
   done
 
   # susfs_init() 由驱动 init 原生调用
@@ -92,6 +97,46 @@ verify_finasu_native_susfs() {
   echo "FinaSU 原生 SUSFS 集成校验通过"
 }
 
+# FinaSU selinux_hide.c 的 cap_capable_fn / audit_log_n_untrustedstring_fn /
+# security_validate_transition_fn 声明位于条件块外，但其唯一使用点
+# my_inode_setxattr() 与 selinux_hide_init() 中的符号解析赋值都在
+# #ifndef CONFIG_KSU_SUSFS 分支内。SUSFS 构建下三者成为未使用变量，
+# clang -Werror,-Wunused-variable 直接中断编译。把声明包进同名条件，
+# 与使用点保持一致；非 SUSFS 构建不受影响。上游已自行修复时跳过。
+fix_finasu_selinux_hide_decls() {
+  local f="$KERNEL_ROOT/KernelSU/kernel/feature/selinux_hide.c"
+  [ -f "$f" ] || return 0
+  grep -q 'cap_capable_fn' "$f" || return 0
+  python3 - "$f" <<'PYEOF'
+import re, sys
+
+path = sys.argv[1]
+s = open(path, encoding="utf-8", errors="surrogateescape").read()
+
+# 三个声明的完整文本（含 6.6 版本分岔的 #if/#else/#endif）
+pat = re.compile(
+    r"static int \(\*cap_capable_fn\)[^\n]*\n[^\n]*\n"
+    r"static void \(\*audit_log_n_untrustedstring_fn\)[^\n]*\n"
+    r"#if LINUX_VERSION_CODE >= KERNEL_VERSION\(6, 6, 0\)\n"
+    r"static int \(\*security_validate_transition_fn\)[^\n]*\n"
+    r"#else\n"
+    r"static int \(\*security_validate_transition_fn\)[^\n]*\n[^\n]*\n"
+    r"#endif\n"
+)
+m = pat.search(s)
+if not m:
+    if "#ifndef CONFIG_KSU_SUSFS\nstatic int (*cap_capable_fn)" in s:
+        print("selinux_hide.c: declarations already guarded, skip")
+        sys.exit(0)
+    print("::error::selinux_hide.c: 未找到预期的三处函数指针声明（上游结构可能已变化）", file=sys.stderr)
+    sys.exit(1)
+
+s = s[:m.start()] + "#ifndef CONFIG_KSU_SUSFS\n" + m.group(0) + "#endif\n" + s[m.end():]
+open(path, "w", encoding="utf-8", errors="surrogateescape").write(s)
+print("selinux_hide.c: wrapped cap_capable/audit_log/security_validate_transition declarations in #ifndef CONFIG_KSU_SUSFS")
+PYEOF
+}
+
 case "$KSU_VARIANT" in
   "SukiSU-Nova"|"BakaSU")
     echo "SukiSU-Nova/BakaSU 使用内置 SUSFS 支持"
@@ -99,6 +144,7 @@ case "$KSU_VARIANT" in
   "FinaSU")
     echo "FinaSU 使用树内原生 SUSFS 集成（驱动侧不打补丁，形态同 SukiSU-Nova/BakaSU）"
     verify_finasu_native_susfs
+    fix_finasu_selinux_hide_decls
     ;;
 esac
 
@@ -109,19 +155,16 @@ if [[ ! "$CURRENT_SUB" =~ ^[0-9]+$ ]]; then
 fi
 
 # ---- susfs4ksu R28 getpriority/priority uid filter 开关归一化 ----
-# 该特性整套代码（含 susfs_switch_to_ksu_domain / susfs_restore_creds 两个辅助
-# 函数）以 CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 为开关，但 SukiSU-Nova(builtin)、
-# BakaSU、FinaSU 的原生驱动 Kconfig 均未定义该选项，同时 SukiSU-Nova 驱动的
-# supercall 分发（CMD_SUSFS_SET_PRIORITY_UID_FILTER）与 pkg_observer 无条件调用
-# susfs_set_priority_uid_filter / susfs_parse_priority_app_strings，于是：
-#   - susfs.c 的两个辅助函数失去唯一调用方，clang -Werror,-Wunused-function
-#     直接中断编译（FinaSU/BakaSU/SukiSU-Nova 三个变体均复现）；
-#   - susfs.h 中的声明被裁掉，SukiSU-Nova 驱动侧报 -Wimplicit-function-declaration。
-# 把开关上提到 CONFIG_KSU_SUSFS（启用 SUSFS 时恒为 y）使特性完整可用。
-# 仅改写预处理指令行：susfs.c 里 copy_config_to_buf() 的
-# "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n" 字符串字面量保持原样，管理器
-# 仍能按原名识别该特性。
+# 旧版驱动未定义该选项，但无条件调用辅助函数，导致 clang 的未使用函数和
+# 隐式声明检查中断构建。仅为这些旧版保留 CONFIG_KSU_SUSFS 兜底；
+# 新版 SukiSU-Nova/BakaSU/FinaSU 已原生提供该选项，必须保留其独立开关。
 normalize_priority_uid_filter_guard() {
+  if grep -RqsE '^[[:space:]]*config[[:space:]]+KSU_SUSFS_PRIORITY_UID_FILTER([[:space:]]|$)' \
+    "$KERNEL_ROOT/KernelSU/kernel/Kconfig"; then
+    echo "驱动已原生支持 PRIORITY_UID_FILTER，保留独立配置"
+    return 0
+  fi
+
   local f
   # 主补丁中的 +#ifdef/+#endif 行（不触碰上下文行，hunk 行数不变，可正常应用）
   [[ -f "$SUSFS_PATCH" ]] \
